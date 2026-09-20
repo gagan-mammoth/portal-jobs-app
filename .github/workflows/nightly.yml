@@ -1,0 +1,35 @@
+name: nightly
+
+on:
+  schedule:
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - run: npm ci
+
+      - name: Write service account key
+        run: printf '%s' "$GOOGLE_SA_KEY" > "$RUNNER_TEMP/sa.json"
+        env:
+          GOOGLE_SA_KEY: ${{ secrets.GOOGLE_SA_KEY }}
+
+      - name: Run nightly collector
+        run: node src/nightly.js
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/sa.json
+          WEBFLOW_PORTAL_TOKEN: ${{ secrets.WEBFLOW_PORTAL_TOKEN }}
+          WEBFLOW_PORTAL_SITE: ${{ secrets.WEBFLOW_PORTAL_SITE }}
+          WEBFLOW_CLIENTS_COLLECTION: ${{ secrets.WEBFLOW_CLIENTS_COLLECTION }}
+          WEBFLOW_CLIENT_TOKEN_MAMMOTH: ${{ secrets.WEBFLOW_CLIENT_TOKEN_MAMMOTH }}
+          WEBFLOW_CLIENT_TOKEN_KDFN: ${{ secrets.WEBFLOW_CLIENT_TOKEN_KDFN }}
+          HARVEST_TOKEN: ${{ secrets.HARVEST_TOKEN }}
+          HARVEST_ACCOUNT_ID: ${{ secrets.HARVEST_ACCOUNT_ID }}

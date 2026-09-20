@@ -1,0 +1,26 @@
+[
+  {
+    "id": "mammoth",
+    "name": "Mammoth",
+    "domain": "mammothagency.ca",
+    "ga4PropertyId": "406619291",
+    "cmsItemId": "6aaa13b39f9f0269a170a4c2",
+    "sheetId":"1fJe5tZ1Gb2KpFJ2nIrUrthzsx8-4Leki5EpWNci8_UU",
+    "webflowSiteId":"65fdbb0acb54c413f5f036b4",
+    "tokenEnv": "WEBFLOW_CLIENT_TOKEN_MAMMOTH",
+    "harvestProjectId":"",
+    "retainerHours":"10"
+  },
+    {
+    "id": "kdfn",
+    "name": "KDFN",
+    "domain": "chasantatay.ca",
+    "ga4PropertyId": "543421452",
+    "cmsItemId": "6aaad08dc81fadc1cddc9bc5",
+    "sheetId":"17AKXQ1SciOs5FdWXRQSCj2gTIKGTWmi4w2-ABHIca2w",
+    "webflowSiteId":"6a147b32fd210a3348bcbace",
+    "tokenEnv": "WEBFLOW_CLIENT_TOKEN_KDFN",
+    "harvestProjectId":"48204164",
+    "retainerHours":"56"
+  }
+]
