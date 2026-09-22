@@ -6,6 +6,8 @@ import { checkUptime } from './sources/uptime.js';
 import { checkSsl } from './sources/ssl.js';
 import { getFormSubmissions } from './sources/webflow-forms.js';
 import { getHarvestHours } from './sources/harvest.js';
+import { getAsanaTasks } from './sources/asana.js';
+import { raiseAlerts } from './alerts.js';
 
 const clients = JSON.parse(readFileSync(new URL('../clients.json', import.meta.url)));
 
@@ -18,6 +20,15 @@ const auth = new google.auth.GoogleAuth({
 });
 const analytics = google.analyticsdata({ version: 'v1beta', auth });
 const sheets = google.sheets({ version: 'v4', auth });
+
+async function attempt(source, fn, problems) {
+  try {
+    return await fn();
+  } catch (err) {
+    problems.push({ source, message: err.message });
+    return null;
+  }
+}
 
 async function writeDailyRow(sheetId, row) {
   const { data } = await sheets.spreadsheets.values.get({ spreadsheetId: sheetId, range: 'daily!A:A' });
@@ -56,72 +67,103 @@ async function updateItem(itemId, fieldData) {
   if (!res.ok) throw new Error(`Webflow ${res.status}: ${await res.text()}`);
 }
 
-const failures = [];
+const allProblems = [];
 
 for (const client of clients) {
-  try {
+  const problems = [];
 
-    const [ga4, uptime, ssl] = await Promise.all([
-      getGa4(analytics, client.ga4PropertyId),
-      checkUptime(client.domain),
-      checkSsl(client.domain)
-    ]);
+  const [ga4, uptime, ssl, forms, harvest, asana] = await Promise.all([
+    attempt('GA4', () => getGa4(analytics, client.ga4PropertyId), problems),
+    attempt('uptime', () => checkUptime(client.domain), problems),
+    attempt('SSL', () => checkSsl(client.domain), problems),
+    attempt('Webflow forms', () => getFormSubmissions(client.webflowSiteId, process.env[client.tokenEnv]), problems),
+    attempt('Harvest', () => getHarvestHours(client.harvestProjectId, process.env.HARVEST_TOKEN, process.env.HARVEST_ACCOUNT_ID), problems),
+    attempt('Asana', () => getAsanaTasks(client.asanaProjectId, process.env.ASANA_TOKEN), problems)
+  ]);
 
-    const forms = await getFormSubmissions(
-      client.webflowSiteId,
-      process.env[client.tokenEnv]
-    );
+  const rowDate = ga4
+    ? ga4.yesterday.date
+    : new Date(Date.now() - 86400000).toISOString().slice(0, 10);
 
-    const harvest = await getHarvestHours(
-      client.harvestProjectId,
-      process.env.HARVEST_TOKEN,
-      process.env.HARVEST_ACCOUNT_ID
-    );
+  const action = await attempt('Sheet', () => writeDailyRow(client.sheetId, [
+    rowDate,
+    ga4 ? ga4.yesterday.sessions : '',
+    ga4 ? ga4.monthTotal : '',
+    uptime ? (uptime.up ? 1 : 0) : '',
+    uptime ? uptime.ms : '',
+    ssl && ssl.days != null ? ssl.days : '',
+    forms ? forms.yesterday : '',
+    harvest ? harvest.hoursUsed : '',
+    ga4 ? ga4.counts.newUsers : '',
+    ga4 ? ga4.counts.returningUsers : '',
+    ga4 ? ga4.counts.mobile : '',
+    ga4 ? ga4.counts.desktop : ''
+  ]), problems);
 
-    const action = await writeDailyRow(client.sheetId, [
-      ga4.yesterday.date,
-      ga4.yesterday.sessions,
-      ga4.monthTotal,
-      uptime.up ? 1 : 0,
-      uptime.ms,
-      ssl.days ?? '',
-      forms.yesterday,
-      harvest.hoursUsed,
-      ga4.counts.newUsers,
-      ga4.counts.returningUsers,
-      ga4.counts.mobile,
-      ga4.counts.desktop
-    ]);
+  const stale = problems
+    .map(p => p.source)
+    .filter(source => source !== 'Sheet' && source !== 'Webflow CMS')
+    .join(',');
 
-    await updateItem(client.cmsItemId, {
-      'sessions-month': ga4.monthTotal,
-      'sessions-30d': ga4.series,
-      'site-up': uptime.up,
-      'response-ms': uptime.ms,
-      'ssl-days': ssl.days ?? 0,
-      'forms-month': forms.monthTotal,
-      'forms-30d-2': forms.series,
-      'hours-used': harvest.hoursUsed,
-      'retainer-hours': client.retainerHours,
-      'worklog': harvest.worklog,
-      'top-pages': ga4.topPages,
-      'sources': ga4.sources,
-      'device-split': ga4.deviceSplit,
-      'new-returning': ga4.newReturning,
-      'new-pct': ga4.newPct,
-      'last-updated': new Date().toISOString()
-    });
+  const fieldData = { 'last-updated': new Date().toISOString(), 'stale': stale };
 
-    console.log(
-      `${client.name}: ${ga4.monthTotal} sessions | ${uptime.up ? 'UP' : `DOWN (${uptime.status})`} ${uptime.ms}ms | SSL ${ssl.days ?? '?'}d | ${forms.monthTotal} forms | ${harvest.hoursUsed}/${client.retainerHours}h | row ${action}`
-    );
-  } catch (err) {
-    failures.push(`${client.name}: ${err.message}`);
-    console.error(`${client.name}: FAILED — ${err.message}`);
+  if (ga4) Object.assign(fieldData, {
+    'sessions-month': ga4.monthTotal,
+    'sessions-30d': ga4.series,
+    'top-pages': ga4.topPages,
+    'sources': ga4.sources,
+    'device-split': ga4.deviceSplit,
+    'new-returning': ga4.newReturning,
+    'new-pct': ga4.newPct
+  });
+
+  if (uptime) Object.assign(fieldData, {
+    'site-up': uptime.up,
+    'response-ms': uptime.ms
+  });
+
+  if (ssl && ssl.days != null) fieldData['ssl-days'] = ssl.days;
+
+  if (forms) Object.assign(fieldData, {
+    'forms-month': forms.monthTotal,
+    'forms-30d-2': forms.series
+  });
+
+  if (harvest) Object.assign(fieldData, {
+    'hours-used': harvest.hoursUsed,
+    'retainer-hours': client.retainerHours,
+    'worklog': harvest.worklog
+  });
+
+  if (asana) fieldData['tasks'] = asana.encoded;
+
+  await attempt('Webflow CMS', () => updateItem(client.cmsItemId, fieldData), problems);
+
+  const parts = [
+    ga4 ? `${ga4.monthTotal} sessions` : 'GA4 —',
+    uptime ? (uptime.up ? `UP ${uptime.ms}ms` : `DOWN (${uptime.status})`) : 'uptime —',
+    ssl && ssl.days != null ? `SSL ${ssl.days}d` : 'SSL —',
+    forms ? `${forms.monthTotal} forms` : 'forms —',
+    harvest ? `${harvest.hoursUsed}/${client.retainerHours}h` : 'hours —',
+    asana ? `${asana.counts.inProgress} active, ${asana.counts.upNext} queued` : 'tasks —',
+    action ? `row ${action}` : 'row —'
+  ];
+
+  console.log(`${client.name}: ${parts.join(' | ')}`);
+
+  for (const p of problems) {
+    console.error(`  ${client.name} \u00b7 ${p.source} — ${p.message}`);
+    allProblems.push({ client: client.name, ...p });
   }
 }
 
-if (failures.length) {
-  console.error(`\n${failures.length} of ${clients.length} clients failed.`);
+if (allProblems.length) {
+  console.error(`\n${allProblems.length} source failure(s) across ${clients.length} client(s).`);
+  try {
+    const result = await raiseAlerts(allProblems, process.env.ASANA_ALERT_PROJECT, process.env.ASANA_TOKEN);
+    console.error(`Asana alerts: ${result.created} opened, ${result.commented} updated.`);
+  } catch (err) {
+    console.error(`Could not raise Asana alerts — ${err.message}`);
+  }
   process.exitCode = 1;
 }

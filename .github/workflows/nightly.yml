@@ -33,3 +33,5 @@ jobs:
           WEBFLOW_CLIENT_TOKEN_KDFN: ${{ secrets.WEBFLOW_CLIENT_TOKEN_KDFN }}
           HARVEST_TOKEN: ${{ secrets.HARVEST_TOKEN }}
           HARVEST_ACCOUNT_ID: ${{ secrets.HARVEST_ACCOUNT_ID }}
+          ASANA_TOKEN: ${{ secrets.ASANA_TOKEN }}
+          ASANA_ALERT_PROJECT: ${{ secrets.ASANA_ALERT_PROJECT }}

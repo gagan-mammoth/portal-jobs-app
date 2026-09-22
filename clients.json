@@ -9,7 +9,8 @@
     "webflowSiteId":"65fdbb0acb54c413f5f036b4",
     "tokenEnv": "WEBFLOW_CLIENT_TOKEN_MAMMOTH",
     "harvestProjectId":"48204164",
-    "retainerHours":"20"
+    "retainerHours":"20",
+    "asanaProjectId": "1217471701145251"
   },
     {
     "id": "kdfn",
@@ -20,7 +21,8 @@
     "sheetId":"17AKXQ1SciOs5FdWXRQSCj2gTIKGTWmi4w2-ABHIca2w",
     "webflowSiteId":"6a147b32fd210a3348bcbace",
     "tokenEnv": "WEBFLOW_CLIENT_TOKEN_KDFN",
-    "harvestProjectId":"48204164",
-    "retainerHours":"56"
+    "harvestProjectId":"",
+    "retainerHours":"56",
+    "asanaProjectId": "1217471701145251"
   }
 ]
