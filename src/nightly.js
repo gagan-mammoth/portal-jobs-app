@@ -9,7 +9,27 @@ import { getHarvestHours } from './sources/harvest.js';
 import { getAsanaTasks } from './sources/asana.js';
 import { raiseAlerts } from './alerts.js';
 
-const clients = JSON.parse(readFileSync(new URL('../clients.json', import.meta.url)));
+const SB_URL = process.env.SUPABASE_URL;
+const SB_KEY = process.env.SUPABASE_SECRET_KEY;
+if (!SB_URL || !SB_KEY) throw new Error('Missing SUPABASE_URL or SUPABASE_SECRET_KEY');
+const sbRes = await fetch(`${SB_URL}/rest/v1/clients?active=eq.true&select=*&order=id`, {
+  headers: { apikey: SB_KEY, Accept: 'application/json' }
+});
+if (!sbRes.ok) throw new Error(`Supabase clients ${sbRes.status}: ${await sbRes.text()}`);
+const clients = (await sbRes.json()).map((r) => ({
+  id: r.id,
+  name: r.name,
+  domain: r.domain ?? '',
+  ga4PropertyId: r.ga4_property_id ?? '',
+  cmsItemId: r.cms_item_id ?? '',
+  sheetId: r.sheet_id ?? '',
+  webflowSiteId: r.webflow_site_id ?? '',
+  tokenEnv: r.token_env ?? '',
+  harvestProjectId: r.harvest_project_id ?? '',
+  retainerHours: r.retainer_hours ?? '',
+  asanaProjectId: r.asana_project_id ?? ''
+}));
+if (!clients.length) throw new Error('No active clients in Supabase');
 
 const auth = new google.auth.GoogleAuth({
   keyFile: process.env.GOOGLE_APPLICATION_CREDENTIALS,
