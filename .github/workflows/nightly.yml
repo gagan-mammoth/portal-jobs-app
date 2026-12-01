@@ -35,3 +35,5 @@ jobs:
           HARVEST_ACCOUNT_ID: ${{ secrets.HARVEST_ACCOUNT_ID }}
           ASANA_TOKEN: ${{ secrets.ASANA_TOKEN }}
           ASANA_ALERT_PROJECT: ${{ secrets.ASANA_ALERT_PROJECT }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
