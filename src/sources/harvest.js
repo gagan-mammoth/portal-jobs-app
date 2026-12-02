@@ -1,9 +1,10 @@
-export async function getHarvestHours(projectId, token, accountId) {
+import { localDate, monthStart } from '../time.js';
+
+export async function getHarvestHours(projectId, token, accountId, tz) {
   if (!projectId) throw new Error('Missing harvestProjectId');
 
-  const now = new Date();
-  const from = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
-  const to = now.toISOString().slice(0, 10);
+  const from = monthStart(tz);
+  const to = localDate(tz);
 
   const entries = [];
   let page = 1;
@@ -27,8 +28,7 @@ export async function getHarvestHours(projectId, token, accountId) {
 
   const byDay = new Map();
   for (const e of entries) {
-    const key = e.spent_date;
-    byDay.set(key, (byDay.get(key) || 0) + e.hours);
+    byDay.set(e.spent_date, (byDay.get(e.spent_date) || 0) + e.hours);
   }
   const worklog = [...byDay.entries()]
     .sort((a, b) => b[0].localeCompare(a[0]))

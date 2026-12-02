@@ -1,65 +1,77 @@
-export async function getGa4(analytics, propertyId) {
-  const property = `properties/${propertyId}`;
+import { localDate, addDays, monthStart, lastNDates } from '../time.js';
 
-  const { data } = await analytics.properties.batchRunReports({
-    property,
-    requestBody: {
-      requests: [
-        {
-          dateRanges: [{ startDate: '30daysAgo', endDate: 'yesterday' }],
-          dimensions: [{ name: 'date' }],
-          metrics: [{ name: 'sessions' }],
-          orderBys: [{ dimension: { dimensionName: 'date' } }],
-          keepEmptyRows: true
-        },
-        {
-          dateRanges: [{ startDate: '30daysAgo', endDate: 'yesterday' }],
-          dimensions: [{ name: 'pagePath' }],
-          metrics: [{ name: 'screenPageViews' }],
-          orderBys: [{ metric: { metricName: 'screenPageViews' }, desc: true }],
-          limit: 5
-        },
-        {
-          dateRanges: [{ startDate: '30daysAgo', endDate: 'yesterday' }],
-          dimensions: [{ name: 'sessionDefaultChannelGroup' }],
-          metrics: [{ name: 'sessions' }],
-          orderBys: [{ metric: { metricName: 'sessions' }, desc: true }],
-          limit: 6
-        },
-        {
-          dateRanges: [{ startDate: '30daysAgo', endDate: 'yesterday' }],
-          dimensions: [{ name: 'deviceCategory' }],
-          metrics: [{ name: 'sessions' }]
-        },
-        {
-          dateRanges: [{ startDate: '30daysAgo', endDate: 'yesterday' }],
-          dimensions: [{ name: 'newVsReturning' }],
-          metrics: [{ name: 'totalUsers' }]
-        }
-      ]
-    }
-  });
+export async function getGa4(analytics, propertyId, tz) {
+  const property = `properties/${propertyId}`;
+  const today = localDate(tz);
+  const yesterday = addDays(today, -1);
+  const start = addDays(yesterday, -29);
+  const dateRanges = [{ startDate: start, endDate: yesterday }];
+
+  const [{ data }, { data: month }] = await Promise.all([
+    analytics.properties.batchRunReports({
+      property,
+      requestBody: {
+        requests: [
+          {
+            dateRanges,
+            dimensions: [{ name: 'date' }],
+            metrics: [{ name: 'sessions' }],
+            orderBys: [{ dimension: { dimensionName: 'date' } }],
+            keepEmptyRows: true
+          },
+          {
+            dateRanges,
+            dimensions: [{ name: 'pagePath' }],
+            metrics: [{ name: 'screenPageViews' }],
+            orderBys: [{ metric: { metricName: 'screenPageViews' }, desc: true }],
+            limit: 5
+          },
+          {
+            dateRanges,
+            dimensions: [{ name: 'sessionDefaultChannelGroup' }],
+            metrics: [{ name: 'sessions' }],
+            orderBys: [{ metric: { metricName: 'sessions' }, desc: true }],
+            limit: 6
+          },
+          {
+            dateRanges,
+            dimensions: [{ name: 'deviceCategory' }],
+            metrics: [{ name: 'sessions' }]
+          },
+          {
+            dateRanges,
+            dimensions: [{ name: 'newVsReturning' }],
+            metrics: [{ name: 'totalUsers' }]
+          }
+        ]
+      }
+    }),
+    analytics.properties.runReport({
+      property,
+      requestBody: {
+        dateRanges: [{ startDate: monthStart(tz), endDate: today }],
+        metrics: [{ name: 'sessions' }]
+      }
+    })
+  ]);
 
   const [daily, pages, channels, devices, newReturning] = data.reports;
 
-  const rows = (daily.rows || []).map(r => ({
-    date: r.dimensionValues[0].value,
-    sessions: Number(r.metricValues[0].value)
-  }));
-  if (!rows.length) throw new Error(`GA4 returned no rows for property ${propertyId}`);
+  const byDate = new Map();
+  for (const r of daily.rows || []) {
+    const v = r.dimensionValues[0].value;
+    byDate.set(`${v.slice(0, 4)}-${v.slice(4, 6)}-${v.slice(6, 8)}`, Number(r.metricValues[0].value));
+  }
+  const series = lastNDates(yesterday, 30).map((d) => byDate.get(d) || 0);
 
-  const monthPrefix = new Date().toISOString().slice(0, 7).replace('-', '');
-  const monthTotal = rows
-    .filter(r => r.date.startsWith(monthPrefix))
-    .reduce((sum, r) => sum + r.sessions, 0);
-  const last = rows[rows.length - 1];
+  const monthTotal = Number(month.rows?.[0]?.metricValues?.[0]?.value || 0);
 
-  const pairs = report =>
+  const pairs = (report) =>
     (report.rows || [])
-      .map(r => `${r.dimensionValues[0].value}|${r.metricValues[0].value}`)
+      .map((r) => `${r.dimensionValues[0].value}|${r.metricValues[0].value}`)
       .join(';');
 
-  const lookup = report => {
+  const lookup = (report) => {
     const out = {};
     for (const r of report.rows || []) out[r.dimensionValues[0].value] = Number(r.metricValues[0].value);
     return out;
@@ -72,12 +84,10 @@ export async function getGa4(analytics, propertyId) {
   const totalUsers = newUsers + returningUsers;
 
   return {
-    series: rows.map(r => r.sessions).join(','),
+    series: series.join(','),
+    seriesLength: series.length,
     monthTotal,
-    yesterday: {
-      date: `${last.date.slice(0, 4)}-${last.date.slice(4, 6)}-${last.date.slice(6, 8)}`,
-      sessions: last.sessions
-    },
+    yesterday: { date: yesterday, sessions: series[series.length - 1] },
     topPages: pairs(pages),
     sources: pairs(channels),
     deviceSplit: `mobile|${device.mobile || 0};desktop|${device.desktop || 0};tablet|${device.tablet || 0}`,

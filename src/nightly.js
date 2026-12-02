@@ -7,14 +7,26 @@ import { getFormSubmissions } from './sources/webflow-forms.js';
 import { getHarvestHours } from './sources/harvest.js';
 import { getAsanaTasks } from './sources/asana.js';
 import { raiseAlerts } from './alerts.js';
+import { DEFAULT_TZ, isValidTimeZone, localDate, addDays } from './time.js';
 
 const RETRY_DELAY_MS = 3000;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const ONLY_CLIENT = String(process.env.CLIENT || '').trim().toLowerCase();
+const ALERTS = String(process.env.ALERTS || '').toLowerCase() === 'true';
+const DRY_RUN = String(process.env.DRY_RUN || '').toLowerCase() === 'true';
+
+console.log(`Run: ${ONLY_CLIENT || 'all'} · alerts ${ALERTS ? 'on' : 'off'} · dry run ${DRY_RUN ? 'on' : 'off'}`);
+
+async function sendAlerts(problems) {
+  if (!ALERTS || DRY_RUN || !problems.length) return null;
+  return raiseAlerts(problems, process.env.ASANA_ALERT_PROJECT, process.env.ASANA_TOKEN);
+}
+
 async function alertAndExit(source, message) {
   console.error(`${source} — ${message}`);
   try {
-    await raiseAlerts([{ client: 'All clients', source, message }], process.env.ASANA_ALERT_PROJECT, process.env.ASANA_TOKEN);
+    await sendAlerts([{ client: 'All clients', source, message }]);
   } catch (err) {
     console.error(`Could not raise Asana alert — ${err.message}`);
   }
@@ -43,7 +55,8 @@ async function loadClients() {
         tokenEnv: r.token_env ?? '',
         harvestProjectId: r.harvest_project_id ?? '',
         retainerHours: r.retainer_hours ?? '',
-        asanaProjectId: r.asana_project_id ?? ''
+        asanaProjectId: r.asana_project_id ?? '',
+        timezone: r.timezone || DEFAULT_TZ
       }));
     } catch (err) {
       lastError = err;
@@ -60,6 +73,14 @@ try {
   await alertAndExit('Supabase', err.message);
 }
 if (!clients.length) await alertAndExit('Supabase', 'No active clients in the clients table');
+
+if (ONLY_CLIENT) {
+  clients = clients.filter((c) => String(c.id).trim().toLowerCase() === ONLY_CLIENT);
+  if (!clients.length) {
+    console.error(`No active client with id "${ONLY_CLIENT}"`);
+    process.exit(1);
+  }
+}
 
 const auth = new google.auth.GoogleAuth({
   keyFile: process.env.GOOGLE_APPLICATION_CREDENTIALS,
@@ -122,7 +143,13 @@ async function updateItem(itemId, fieldData) {
   if (!res.ok) throw new Error(`Webflow ${res.status}: ${await res.text()}`);
 }
 
-function setupGaps(client) {
+function retainerOf(client) {
+  if (client.retainerHours === '' || client.retainerHours == null) return null;
+  const n = Number(client.retainerHours);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function setupGaps(client, tzOk) {
   const gaps = [];
   if (!client.cmsItemId) gaps.push('cms_item_id is empty, so the portal page cannot be updated');
   if (!client.sheetId) gaps.push('sheet_id is empty');
@@ -130,6 +157,8 @@ function setupGaps(client) {
   if (!client.ga4PropertyId) gaps.push('ga4_property_id is empty');
   if (!client.asanaProjectId) gaps.push('asana_project_id is empty');
   if (!client.harvestProjectId) gaps.push('harvest_project_id is empty, so hours are not updating');
+  if (retainerOf(client) == null) gaps.push('retainer_hours is empty or not a number above 0');
+  if (!tzOk) gaps.push(`timezone "${client.timezone}" is not a valid time zone, using ${DEFAULT_TZ}`);
   if (!client.tokenEnv) gaps.push('token_env is empty');
   else if (!process.env[client.tokenEnv]) gaps.push(`GitHub secret ${client.tokenEnv} is missing (add it to the repo secrets and to the env block in nightly.yml)`);
   return gaps;
@@ -141,7 +170,9 @@ const cmsFailures = [];
 
 for (const client of clients) {
   const problems = [];
-  const gaps = setupGaps(client);
+  const tzOk = isValidTimeZone(client.timezone);
+  const tz = tzOk ? client.timezone : DEFAULT_TZ;
+  const gaps = setupGaps(client, tzOk);
   if (gaps.length) problems.push({ source: 'Setup', message: gaps.join('\n') });
 
   const has = {
@@ -153,48 +184,36 @@ for (const client of clients) {
   };
 
   const [ga4, uptime, ssl, forms, harvest, asana] = await Promise.all([
-    has.ga4 ? attempt('GA4', () => getGa4(analytics, client.ga4PropertyId), problems) : skip(),
+    has.ga4 ? attempt('GA4', () => getGa4(analytics, client.ga4PropertyId, tz), problems) : skip(),
     has.site ? attempt('uptime', () => checkUptime(client.domain), problems) : skip(),
     has.site ? attempt('SSL', () => checkSsl(client.domain), problems) : skip(),
-    has.forms ? attempt('Webflow forms', () => getFormSubmissions(client.webflowSiteId, process.env[client.tokenEnv]), problems) : skip(),
-    has.harvest ? attempt('Harvest', () => getHarvestHours(client.harvestProjectId, process.env.HARVEST_TOKEN, process.env.HARVEST_ACCOUNT_ID), problems) : skip(),
+    has.forms ? attempt('Webflow forms', () => getFormSubmissions(client.webflowSiteId, process.env[client.tokenEnv], tz), problems) : skip(),
+    has.harvest ? attempt('Harvest', () => getHarvestHours(client.harvestProjectId, process.env.HARVEST_TOKEN, process.env.HARVEST_ACCOUNT_ID, tz), problems) : skip(),
     has.asana ? attempt('Asana', () => getAsanaTasks(client.asanaProjectId, process.env.ASANA_TOKEN), problems) : skip()
   ]);
 
-  const rowDate = ga4
-    ? ga4.yesterday.date
-    : new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  const sslOk = Boolean(ssl && ssl.days != null);
+  const notSetup = [];
+  const stale = [];
+  const mark = (name, configured, ok) => {
+    if (!configured) notSetup.push(name);
+    else if (!ok) stale.push(name);
+  };
+  mark('GA4', has.ga4, Boolean(ga4));
+  mark('uptime', has.site, Boolean(uptime));
+  mark('SSL', has.site, sslOk);
+  mark('Webflow forms', has.forms, Boolean(forms));
+  mark('Harvest', has.harvest, Boolean(harvest));
+  mark('Asana', has.asana, Boolean(asana));
 
-  const action = client.sheetId
-    ? await attempt('Sheet', () => writeDailyRow(client.sheetId, [
-        rowDate,
-        ga4 ? ga4.yesterday.sessions : '',
-        ga4 ? ga4.monthTotal : '',
-        uptime ? (uptime.up ? 1 : 0) : '',
-        uptime ? uptime.ms : '',
-        ssl && ssl.days != null ? ssl.days : '',
-        forms ? forms.yesterday : '',
-        harvest ? harvest.hoursUsed : '',
-        ga4 ? ga4.counts.newUsers : '',
-        ga4 ? ga4.counts.returningUsers : '',
-        ga4 ? ga4.counts.mobile : '',
-        ga4 ? ga4.counts.desktop : ''
-      ]), problems)
-    : null;
+  const retainer = retainerOf(client);
+  const rowDate = addDays(localDate(tz), -1);
 
-  const staleSources = new Set(
-    problems
-      .map((p) => p.source)
-      .filter((source) => !['Sheet', 'Webflow CMS', 'Setup'].includes(source))
-  );
-  if (!ga4) staleSources.add('GA4');
-  if (!uptime) staleSources.add('uptime');
-  if (!ssl || ssl.days == null) staleSources.add('SSL');
-  if (!forms) staleSources.add('Webflow forms');
-  if (!harvest) staleSources.add('Harvest');
-  if (!asana) staleSources.add('Asana');
-
-  const fieldData = { 'last-updated': new Date().toISOString(), 'stale': [...staleSources].join(',') };
+  const fieldData = {
+    'last-updated': new Date().toISOString(),
+    'stale': stale.join(','),
+    'not-setup': notSetup.join(',')
+  };
 
   if (ga4) Object.assign(fieldData, {
     'sessions-month': ga4.monthTotal,
@@ -211,38 +230,61 @@ for (const client of clients) {
     'response-ms': uptime.ms
   });
 
-  if (ssl && ssl.days != null) fieldData['ssl-days'] = ssl.days;
+  if (sslOk) fieldData['ssl-days'] = ssl.days;
 
   if (forms) Object.assign(fieldData, {
     'forms-month': forms.monthTotal,
     'forms-30d-2': forms.series
   });
 
+  if (retainer != null) fieldData['retainer-hours'] = retainer;
+
   if (harvest) Object.assign(fieldData, {
     'hours-used': harvest.hoursUsed,
-    'retainer-hours': client.retainerHours,
     'worklog': harvest.worklog
   });
 
   if (asana) fieldData['tasks'] = asana.encoded;
 
-  if (client.cmsItemId) {
-    await attempt('Webflow CMS', () => updateItem(client.cmsItemId, fieldData), problems);
-    if (problems.some((p) => p.source === 'Webflow CMS')) cmsFailures.push(client.name);
+  let action = null;
+  if (DRY_RUN) {
+    console.log(`  [dry run] ${client.name} (${tz}): sessions-month ${fieldData['sessions-month'] ?? '—'} · series ${ga4 ? ga4.seriesLength : '—'} days · hours-used ${fieldData['hours-used'] ?? '—'} · retainer-hours ${fieldData['retainer-hours'] ?? '—'} · stale "${fieldData.stale}" · not-setup "${fieldData['not-setup']}" · sheet row ${rowDate}`);
   } else {
-    cmsFailures.push(client.name);
+    if (client.sheetId) {
+      action = await attempt('Sheet', () => writeDailyRow(client.sheetId, [
+        rowDate,
+        ga4 ? ga4.yesterday.sessions : '',
+        ga4 ? ga4.monthTotal : '',
+        uptime ? (uptime.up ? 1 : 0) : '',
+        uptime ? uptime.ms : '',
+        sslOk ? ssl.days : '',
+        forms ? forms.yesterday : '',
+        harvest ? harvest.hoursUsed : '',
+        ga4 ? ga4.counts.newUsers : '',
+        ga4 ? ga4.counts.returningUsers : '',
+        ga4 ? ga4.counts.mobile : '',
+        ga4 ? ga4.counts.desktop : ''
+      ]), problems);
+    }
+
+    if (client.cmsItemId) {
+      await attempt('Webflow CMS', () => updateItem(client.cmsItemId, fieldData), problems);
+      if (problems.some((p) => p.source === 'Webflow CMS')) cmsFailures.push(client.name);
+    } else {
+      cmsFailures.push(client.name);
+    }
   }
 
   const parts = [
-    ga4 ? `${ga4.monthTotal} sessions` : 'GA4 —',
+    ga4 ? `${ga4.monthTotal} sessions this month` : 'GA4 —',
     uptime ? (uptime.up ? `UP ${uptime.ms}ms` : `DOWN (${uptime.status})`) : 'uptime —',
-    ssl && ssl.days != null ? `SSL ${ssl.days}d` : 'SSL —',
+    sslOk ? `SSL ${ssl.days}d${ssl.valid ? '' : ' (not valid)'}` : 'SSL —',
     forms ? `${forms.monthTotal} forms` : 'forms —',
-    harvest ? `${harvest.hoursUsed}/${client.retainerHours}h` : 'hours —',
+    harvest ? `${harvest.hoursUsed}/${retainer ?? '?'}h` : 'hours —',
     asana ? `${asana.counts.inProgress} active, ${asana.counts.upNext} queued` : 'tasks —',
-    action ? `row ${action}` : 'row —',
-    cmsFailures.includes(client.name) ? 'portal NOT updated' : 'portal updated'
-  ];
+    DRY_RUN ? 'no writes' : (action ? `row ${action}` : 'row —'),
+    DRY_RUN ? '' : (cmsFailures.includes(client.name) ? 'portal NOT updated' : 'portal updated')
+  ].filter(Boolean);
 
   console.log(`${client.name}: ${parts.join(' | ')}`);
 
@@ -253,10 +295,11 @@ for (const client of clients) {
 }
 
 if (allProblems.length) {
-  console.error(`\n${allProblems.length} problem(s) across ${clients.length} client(s). Details are in the Asana alert tasks.`);
+  console.error(`\n${allProblems.length} problem(s) across ${clients.length} client(s).`);
   try {
-    const result = await raiseAlerts(allProblems, process.env.ASANA_ALERT_PROJECT, process.env.ASANA_TOKEN);
-    console.error(`Asana alerts: ${result.created} opened, ${result.commented} updated.`);
+    const result = await sendAlerts(allProblems);
+    if (result) console.error(`Asana alerts: ${result.created} opened, ${result.commented} updated.`);
+    else console.error('Asana alerts are off for this run.');
   } catch (err) {
     console.error(`Could not raise Asana alerts — ${err.message}`);
     process.exitCode = 1;
